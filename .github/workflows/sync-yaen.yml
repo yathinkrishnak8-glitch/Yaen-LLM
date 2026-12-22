@@ -1,0 +1,96 @@
+name: Sync YAEN Files from Drive & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all files from Google Drive (yaen_outputs)
+        run: |
+          set -euo pipefail
+          mkdir -p models tokenizer reports
+
+          # Model binary (362 MB) -> uploaded to GitHub Release (NOT plain git push; >100 MB limit)
+          curl -fL "https://drive.usercontent.google.com/download?id=18AIzIFLbi5PKjwaLh8P_Z_YEMCqMOjX0&export=download&confirm=t" \
+            -o models/yaen-350m-v1-Q8_0.gguf
+
+          # Verify SHA-256 against the known checksum
+          echo "30ceaaf8084503946604b4163c4a13692ffd69a37331a113f0e39dafb71bbb80  models/yaen-350m-v1-Q8_0.gguf" > models/SHA256SUMS.txt
+          sha256sum -c models/SHA256SUMS.txt
+
+          # Harness & benchmark reports
+          curl -fL "https://drive.usercontent.google.com/download?id=1C5tch2P855Ng_e-ZlXr2_1QMcDLjmph3&export=download&confirm=t" \
+            -o kcart_lab.py
+          curl -fL "https://drive.usercontent.google.com/download?id=11pgCNNoVia3WkI3AEYZ7ImJrfEfULmXf&export=download&confirm=t" \
+            -o reports/agy_validation_report.json
+          curl -fL "https://drive.usercontent.google.com/download?id=1e7LmjSYMncmzUl9uHIsGdJnF8gooCk3u&export=download&confirm=t" \
+            -o reports/agy_validation_report_none.json
+
+          # Tokenizer & config metadata (<5 MB total)
+          curl -fL "https://drive.usercontent.google.com/download?id=1Knltw8n5Lk35a1nH4kj2el93ZrVuFQHt&export=download&confirm=t" \
+            -o tokenizer/config.json
+          curl -fL "https://drive.usercontent.google.com/download?id=1mK5s4zU3xdXu7iN1yaqfN9zwhcrtYIMh&export=download&confirm=t" \
+            -o tokenizer/generation_config.json
+          curl -fL "https://drive.usercontent.google.com/download?id=1IJojEstLv8I2S8VB1514WiyJzIAq8MFY&export=download&confirm=t" \
+            -o tokenizer/tokenizer.json
+          curl -fL "https://drive.usercontent.google.com/download?id=1YczOpa5pUJP2RXpsWShoxkhpJGmrq0Hb&export=download&confirm=t" \
+            -o tokenizer/tokenizer_config.json
+          curl -fL "https://drive.usercontent.google.com/download?id=1V02HkPuwJgq9GWe575rf2qlUpEr0bQwE&export=download&confirm=t" \
+            -o tokenizer/chat_template.jinja
+
+      - name: Run kcart_lab.py self-test
+        run: python3 kcart_lab.py self-test
+
+      - name: Commit small files into repo (skip 362 MB GGUF)
+        run: |
+          set -euo pipefail
+          # Ensure large GGUF is never staged by plain git
+          grep -qxF 'models/*.gguf' .gitignore 2>/dev/null || echo 'models/*.gguf' >> .gitignore
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .gitignore kcart_lab.py models/SHA256SUMS.txt tokenizer/ reports/
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync KCart harness, tokenizer metadata, checksums, and reports"
+            git push
+          else
+            echo "No changes to commit."
+          fi
+
+      - name: Create/Update GitHub Release with GGUF model & artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              models/yaen-350m-v1-Q8_0.gguf \
+              models/SHA256SUMS.txt \
+              kcart_lab.py \
+              reports/agy_validation_report.json \
+              reports/agy_validation_report_none.json \
+              --clobber
+          else
+            gh release create "$TAG" \
+              models/yaen-350m-v1-Q8_0.gguf \
+              models/SHA256SUMS.txt \
+              kcart_lab.py \
+              reports/agy_validation_report.json \
+              reports/agy_validation_report_none.json \
+              --title "YAEN ${TAG} (LFM2.5-350M Q8_0)" \
+              --notes "Auto-synced from Drive. SHA-256 verified. Ship-ready under --constraint json_schema (avg score 96.64, 100% schema compliance, 100% grounding)."
+          fi
